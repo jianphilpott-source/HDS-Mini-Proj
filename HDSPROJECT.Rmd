@@ -1,0 +1,269 @@
+---
+title: "High-Dimensional Statistics Mini-Project"
+subtitle: "A Comparison of Regularised Elastic Net Regression on Full vs Principal Component Decomposed Design Matrices for Prostate Tissue Classification from Gene Expression Data"
+output: 
+  pdf_document: default
+bibliography: refs.bib
+link-citations: true
+geometry:
+- top=0.5in
+- bottom=0.75in
+- left=0.5in
+- right=0.5in
+abstract: |
+    We analyse the high dimensional ```prostate``` dataset. We evaluate the rank and correlation of the design matrix, and look at the principal component decomposition of the design matrix. We split the data into a 70/30 train and test split. We perform cross validated elastic net logistic regression on both the full design matrix and the PC decomposition matrix for the training data, whilst varying $\alpha$ to consider which penalty weighting is optimal, as well as varying the number of principal components we include. We find that the optimal predictive performance is similar on our train/test split in both models, and conclude that the reduction of covariates through PCA does not jeopardise the predictive performance of the model compared to using the full design matrix for this data. Overall, we found that the optimal PCA model uses 26 components whilst retaining 86.8% of the training data varaince. This is significantly less than the 6033 variables of the full design matrix model. Both models performed similarly with respect to MSE on the test data, with 0.1080 and 0.1074 for PCA and full design matrix models respectively. Both models correctly classified the vast majority of observations, with the PCA model classifying 26/30 samples, compared to 27/30 for the full design matrix. To conclude, we discuss how we can further tune predictive performance in these models, and other ways that we can model and predict the diagnosis of prostate tissue from gene expression data.
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+# 1. Introduction and Motivation
+
+Prostate cancer is the most common cancer in the UK in men. One in eight men are diagnosed with it throughout their lifetime, with this proportion increasing in black men [@prostatecanceruk_facts]. To this end, it is incredibly important that we understand what genetic markers can indicate it, so that we can make better predictions about diagnoses. Prostate tissue samples can be categorised as normal or tumour. 
+
+@singh_gene_2002 used gene expression data to determine which genes have strong correlation with whether or not prostate tissue is normal or a tumour. We can then use this to make predictions about whether or not tissue is a tumour based on gene expression in a new patient. 
+
+In this project, we explore the `prostate` tumour dataset used by @singh_gene_2002. We will use techniques suitable for high dimensional datasets, with $p\gg n$, to circumvent the "curse of dimensionality". We begin by analysing correlation between covariates, before using principal component analysis, and then using regularisation regression techniques to fit models and make predictions on test data. The question that we specifically look to address here is whether or not PCA based design matrices preserve the predictive performance of using full design matrices on test data when classifying normal and tumour prostate tissue from gene expression data using elastic net regularised regression. We also consider the significant dimensional reduction potential PCA gives us in our analysis, and how we can tune the number of dimensions we reduce to give optimal performance on the data.
+
+# 2. Data Analysis
+
+## 2.1 Data extraction and Pre Processing
+
+```{r, include = FALSE, echo = FALSE}
+library(keras)
+library(spls)
+library(glmnet)
+library(caret)
+set.seed(12346)
+```
+
+We extract our dataset from the `spls` package, as well as splitting our data frame into labels and a matrix of covariates.
+
+```{r}
+data("prostate", package = "spls")
+X <- prostate$x
+Y <- prostate$y
+dim(X)
+```
+```{r, echo = FALSE, fig.align='center'}
+barplot(table(Y), main = "Number of Normal and Tumour Tissue Samples")
+
+```
+
+
+Note that 0 represents normal tissue, 1 represents tumour tissue. Our observations are split pretty equally with normal and tumour classifications being around 50 each in this dataset. This tells us that both classes should contribute equally to the fit of our eventual regression model, which will likely give us better predictive performance in the test phase. 
+
+We can see that our data has 6033 features and 102 observations, so $p\gg n$, hence we will need to ensure that our data analysis does not fail with the curse of dimensionality.
+
+It is also worth considering the rank of our covariates matrix, as this will allow us to explore which methods are suitable for us here in the high dimensional setting.
+
+```{r}
+
+qr(X)$rank
+
+```
+
+We can see our design matrix has full row rank, but not full column rank, hence $X^TX$ is singular, so methods like the ordinary least squares (OLS) estimator would not be suitable, nor unique.
+
+Another check we can perform is correlation between the covariates
+
+```{r, echo = FALSE, out.width = "55%", fig.align= 'center'}
+Correlations <- cor(X)
+hist(Correlations)
+```
+
+from which we can see that our features are correlated. This is important as we will see later on that certain fitting methods may struggle to implement good dimensional reductions due to the correlations in the covariates, so we need to either work around this, or find a way to transform the correlated covariates to uncorrelated, one of which is PCA. 
+
+### 2.1.1 Training and Test Split
+
+We have correlated features here, and we ideally want an similar proportion of normal and tumour tissue in both splits, so perhaps a 70/30 stratified split, by using `createDataPartition` in `caret`. We deliberately keep the classification ratio similar in both sets here so that the test set has a sufficient proportion of both classes so that we can test and make predictions on both classes, not just one. 70/30 also keeps a sufficient number of samples in both sets.
+
+```{r, echo = FALSE}
+train_indices <- createDataPartition(factor(prostate$y), p = 0.7, list = FALSE)
+prostate_train_X <- prostate$x[train_indices,]
+prostate_test_X <- prostate$x[-train_indices,]
+prostate_train_Y <- prostate$y[train_indices]
+prostate_test_Y <- prostate$y[-train_indices]
+
+table(prostate_train_Y)
+table(prostate_test_Y)
+```
+
+So we can see the proportions are approximately the same for the test and train data, accounting for rounding.
+
+## 2.2 Principal Component Analysis (PCA)
+
+Principal Component Analysis (PCA) is a tool that allows us to perform dimensional reduction on a dataset. Here, it will also help us to transform the correlated data to become uncorrelated by combining variables that capture similar patterns of variations.
+
+In the high dimensional setting, PCA takes a dataset and essentially projects it down to a low dimensional dataset, whilst preserving important information via the features that capture the most variation [@abdi_principal_2010].
+
+```{r}
+summary(rowMeans(prostate_train_X))
+```
+
+We can see the row means of the training samples are close to 0, and `prcomp` centres each gene by it's mean by default, so we need not include the `centre` argument.
+
+One key issue with PCA in the high dimensional setting is efficiency. For PCA, as we would be doing calculations involving eigen-decompositions, high dimensional matrices can cause bottlenecks. In fact we end up with $\mathcal{O}(p^3)$ time complexity [@bandeira_mathematics_2026]. Hence we need to use an SVD decomposition instead, reducing the computational cost to $\mathcal{O}(ndp)$, where $d$ is the number of leading eigenvectors, which in this case will be $n$ as we want all of them. Overall our time complexity reduces to $\mathcal{O}(n^2p)$, which is a significant improvement when $p\gg n$. The function `prcomp()` in `r` does this automatically, so we can simply apply this to our design matrix. 
+
+```{r, include = FALSE, echo = FALSE}
+pca <- prcomp(prostate_train_X)
+summary(pca)
+```
+
+The output can be found in Appendix A. We can see that the first principal component accounts for approximately 50% of the variation in the data and then once we get to the $71^\text{st}$ principal component, we can explain all of the variations in data, which is a huge improvement from 6033 covariates. We could reduce our dataframe at most to $X\in\mathbb{R}^{72\times71}$, or in other words $n\times (n-1)$ (for the training data) and hence we can continue with our data analysis, whilst keeping as much of our information without using the full design matrix. It is not immediately clear how many PCs we should choose to use, but for our overarching question of whether or not PC decompositions can give us the same level of accuracy as the full design matrix, it may be worth trying out different numbers of kept PCs.
+
+This can be achieved in a few ways, namely by testing the error that comes with a varying number of principal components included. We can see that around 83% of the variation can be explained by the first 20 principal components, so perhaps that would be a good place to start our tests.
+
+## 2.3 Regularised Regression
+
+### 2.3.1 Training Regression Models on PC and Full Design Matrices
+
+We can use the `glmnet` package to quickly fit regression models for our data. Specifically we look to fit an elastic net logistic regression model given in `glmnet` as $$\boldsymbol{\hat{\beta}}_{EN} =  \arg \min_{\boldsymbol{\beta} \in \mathbb{R}^p }\bigg\{A+\lambda\bigg(\alpha\lVert \boldsymbol{\beta} \rVert_1^1 + \frac{(1-\alpha)}{2} \lVert \boldsymbol{\beta} \rVert_2^2 \bigg)\bigg\}, \space \alpha \in [0,1]$$ where A is the log-loss of logistic regression [@friedman_regularization_2010] .
+
+We do this here as we have relatively high correlation between our covariates, so our model becomes sparse in groups of correlated features, and we also get the sparse effect from Lasso without purely leaving out genes that still may have correlation with other genes. We can control the effects of the penalties via our weighting parameter $\alpha$. We can also tune $\alpha$ to determine which weighting of elastic net gives us the lowest cross-validation MSE in our training data.
+
+In our model we use Mean Squared Error (MSE), predominantly as it penalizes large errors heavily, which in the context of tissue diagnosis is very important to do. 
+
+We begin by attempting to tune $\alpha$ with the principal component design matrix, as well as the number of principal components. We also note here that we do not include the full 72 components, as the 72nd PC will always have 0 training variance, and in fact we can have at most 71 nonzero-variance PCs in this case [@abdi_principal_2010].
+
+```{r}
+alphas <- seq(0, 1, by = 0.02)
+n  <- seq(20, 71, by = 3)
+mse_pc <- matrix(0,nrow = length(alphas), ncol = length(n))
+
+for (j in 1:length(n)){
+  train_pcX <- pca$x[, seq_len(n[j])]
+  for (i in 1:length(alphas)){
+    model <- cv.glmnet(train_pcX, prostate_train_Y, alpha = alphas[i], type.measure = "mse", 
+                       family = "binomial")
+    mse_pc[i,j] <- min(model$cvm)
+  }
+}
+best <- arrayInd(which.min(mse_pc), dim(mse_pc))
+alpha_validated_pc <- alphas[best[1,1]]
+alpha_validated_pc
+mse_pc[[best[1,1], best[1,2]]]
+pc_num <- n[best[1,2]]
+pc_num
+```
+
+We find that that 26 principal components is optimal here, giving us an MSE of 0.0608, and optimal $\alpha=0.8$, so nearly pure lasso. Note in Appendix A that 26 PCs explain 86.8% of the training data variance.
+
+We then do the same with the full design matrix.
+
+```{r, echo = FALSE, fig.align='center'}
+mse_full <- rep(0,length(alphas))
+for (i in 1:length(alphas)){
+  model <- cv.glmnet(prostate_train_X, prostate_train_Y, alpha = alphas[i], type.measure = "mse", family = "binomial")
+  mse_full[i] <- min(model$cvm)
+}
+
+plot(alphas, mse_full)
+alpha_validated_full <- alphas[which.min(mse_full)]
+alpha_validated_full
+mse_full[which.min(mse_full)]
+
+```
+
+So we see that the full design matrix needs $\alpha = 0.2$ to be optimal w.r.t. MSE. We also give the optimal MSE of 0.0891. 
+
+We see that our MSE here is slightly higher than our PCA MSE, suggesting that the PC design matrix gives us better performance on the training data w.r.t. MSE, but not by much at the moment.
+
+### 2.3.2 Diagnostics and Predictive Performance
+
+We can now estimate the predictive performance of both models by making predictions on test design matrix, and then comparing our predictions to the true diagnoses in our test set using MSE, accuracy, precision and recall. The code for this section can be found in the full RMarkdown File in Appendix B.
+
+```{r, include=FALSE}
+train_pcX <- pca$x[, seq_len(pc_num)]
+test_pcX <- predict(pca, newdata = prostate_test_X)[, seq_len(pc_num)]
+model_1 <- cv.glmnet(train_pcX, prostate_train_Y, alpha = alpha_validated_pc, family = "binomial", type.measure = "mse")
+preds_1 <- predict(model_1, newx = test_pcX, s = model_1$lambda.min, type = "response")
+error_1 <- mean((preds_1- prostate_test_Y)^2)
+error_1
+pred_class_1 <- as.integer(preds_1 >= 0.5) 
+table(Actual = factor(prostate_test_Y, levels = c(0,1)), Predicted = factor(pred_class_1, levels = c(0,1)))
+pca_test_accuracy <- mean(pred_class_1 == prostate_test_Y)
+pca_recall = sum(pred_class_1 == 1 & prostate_test_Y == 1)/sum(prostate_test_Y == 1)
+pca_precision = sum(pred_class_1 == 1 & prostate_test_Y == 1)/sum(pred_class_1 == 1)
+pca_recall
+pca_precision
+pca_test_accuracy
+
+model_2 <- cv.glmnet(prostate_train_X, prostate_train_Y, alpha = alpha_validated_full, family = "binomial", type.measure = "mse")
+preds_2 <- predict(model_2, newx = prostate_test_X, s = model_2$lambda.min, type = "response")
+error_2 <- mean((preds_2- prostate_test_Y)^2)
+error_2
+pred_class_2 <- as.integer(preds_2 >= 0.5) 
+table(Actual = factor(prostate_test_Y, levels = c(0,1)), Predicted = factor(pred_class_2, levels = c(0,1)))
+full_test_accuracy <- mean(pred_class_2 == prostate_test_Y)
+full_recall = sum(pred_class_2 == 1 & prostate_test_Y == 1)/sum(prostate_test_Y == 1)
+full_precision = sum(pred_class_2 == 1 & prostate_test_Y == 1)/sum(pred_class_2 == 1)
+full_recall
+full_precision
+full_test_accuracy
+
+diagnostics <- data.frame(
+  Model = c("PCA Elastic Net", "Full Matrix Elastic Net"),
+  `Test MSE` = c(error_1,error_2),
+  `Test Accuracy` = c(pca_test_accuracy, full_test_accuracy),
+  `Test Precision` = c(pca_precision, full_precision),
+  `Test Recall` = c(pca_recall, full_recall),
+  check.names = FALSE
+)
+
+```
+
+We can therefore give the full confusion matrices for PCA
+
+```{r, echo = FALSE}
+table(Actual = factor(prostate_test_Y, levels = c(0,1)), Predicted = factor(pred_class_1, levels = c(0,1)))
+```
+
+as well as the full design matrix.
+
+```{r, echo = FALSE}
+table(Actual = factor(prostate_test_Y, levels = c(0,1)), Predicted = factor(pred_class_2, levels = c(0,1)))
+```
+
+
+```{r echo = FALSE, results = 'asis'}
+library(knitr)
+kable(diagnostics, digits = 4, caption = "Predictive Diagnostics on Test Set for PC and Full Design Matrices")
+```
+
+We can see that performance metrics on the whole are pretty good in both models, with no huge differences across the board, other than recall which was lower in both models. This suggests that the predictive performance of both models is similar for this dataset, and therefore we can conclude that the PCA model gives us significant dimensionality reduction whilst retaining most of the predictive performance of the full design matrix elastic net model. 
+
+We also note here that the number of false positives in the PCA model is the same as the number in the full design matrix model. However we note that the number of false negatives is 3 and 2 in the PCA and full design matrix models respectively. 
+
+False negatives are especially bad in the context of tissue diagnosis as a negative diagnosis would often mean no further testing or treatment is given to the patient. This means that if we were to use these models to make predictions, it would be useful to conduct further tests, or try to tune the model further, with potentially more samples, to try and reduce the number of false negatives to as close to zero as possible. In practice, we often wish to prevent further medical testing when it's not necessary, so a practitioner may choose to tune the model further before using it for predictions.
+
+# 3.Conclusions and Discussions
+
+On our 30-sample stratified test set, the principal component model, chosen to just use the first 26 PCs, had a test MSE of 0.1080, compared the full design matrix with 6033 covariates with a test MSE of 0.1074, which is a 0.0006 difference. This suggests that the information that was explanatory for classification was retained in the leading 26 PCs. We also note that the MSE stays broadly the same, but classification performance differs, albeit not by much. This is mostly due to the MSE using probabilities compared to the sample labels, whereas our other performance metrics come after applying a threshold of 0.5.
+
+We also saw that the PC model correctly classified 26 samples with 3 false negatives, compared to the full model correctly classifying 27 samples with 2 false negatives. The predictive performance in both models is similar in this split, but PCA reduced the number of inputs into our elastic net regression by 6007, which is a significant reduction, but mostly retained the model accuracy, precision and recall of the predictions. We also note the small number of samples in this dataset, meaning any misclassifications can affect our diagnostics substantially, so whilst the gap in recall may seem large, it actually represents 1 extra misclassification. 
+
+For future work, we consider that we ideally would want as few false negatives as possible in our models, so a potential next step could be to further tune the model and classification threshold to something smaller to improve recall. We could also consider what happens if we use even fewer principal components than 20, and test whether or not the small number of PCs still retains the predictive performance. 
+
+# Bibliography
+
+
+::: {#refs}
+:::
+
+\newpage
+
+# Appendix A. PCA Decomposition Summary
+
+```{r}
+summary(pca)
+```
+
+\newpage
+
+# Appendix B. Full R Markdown Source Code for the Project
+
+Full Source Code (via RMarkdown) for this Project can also be found in 
+
+https://github.com/jianphilpott-source/HDS-Mini-Proj
